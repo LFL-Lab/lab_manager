@@ -1,21 +1,13 @@
 #!/bin/bash
-
-# Check if lab_members.json is staged for commit (exact match, avoid matching .enc)
-if git diff --cached --name-only | grep -Fqx 'lab_members.json'; then
-    echo "lab_members.json has changed. Encrypting the file..."
-
-    # Use existing SECRET_KEY or prompt for it
-    if [ -z "$SECRET_KEY" ]; then
-        read -sp "Enter encryption key: " SECRET_KEY
+# lab_members.json is gitignored, so re-encrypt it whenever it is newer than the committed .enc copy.
+if [ -f lab_members.json ] && [ lab_members.json -nt lab_members.json.enc ]; then
+    echo "lab_members.json changed. Encrypting it into lab_members.json.enc..."
+    KEY="${SECRET_KEY_LAB:-$SECRET_KEY}"
+    if [ -z "$KEY" ]; then
+        read -rsp "Enter the lab_members encryption key (GitHub secret SECRET_KEY_LAB): " KEY </dev/tty
         echo
     fi
-
-    # Encrypt lab_members.json
-    openssl aes-256-cbc -salt -a -e -in lab_members.json -out lab_members.json.enc -pass pass:$SECRET_KEY -pbkdf2
-
-    # Stage the encrypted file
+    LAB_KEY="$KEY" openssl aes-256-cbc -salt -a -e -in lab_members.json -out lab_members.json.enc -pass env:LAB_KEY -pbkdf2
     git add lab_members.json.enc
-
-    # Notify the user
-    echo "lab_members.json has been encrypted and lab_members.json.enc has been staged for commit."
+    echo "lab_members.json.enc staged."
 fi

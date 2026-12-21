@@ -2,7 +2,7 @@ name: LFL Lab Manager
 
 on:
   schedule:
-    - cron: '0 14 * * *' # This sets the job to run at 2:00 PM UTC every day, which is 7:00 AM PDT
+    - cron: '0 14 * * *' # 14:00 UTC = 6/7 AM in Los Angeles; GitHub often starts it hours late, which is fine
   workflow_dispatch:
     inputs:
       force_maintenance:
@@ -10,9 +10,20 @@ on:
         required: false
         default: 'false'
         type: choice
-        options:
-          - 'false'
-          - 'true'
+        options: ['false', 'true']
+      dry_run:
+        description: 'Dry run: print what would be sent without emailing, posting or saving'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+concurrency:
+  group: lab-manager
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   run-lab-manager:
@@ -20,81 +31,55 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
-      - name: Cache pip dependencies
-        uses: actions/cache@v3
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Decrypt client_secret.json
-        env:
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-        run: |
-          openssl aes-256-cbc -salt -a -d -in client_secret.json.enc -out client_secret.json -pass pass:$SECRET_KEY -pbkdf2
+      - name: Run tests
+        run: python -m unittest discover -s tests
 
-      - name: Decrypt token.pickle
-        env:
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-        run: |
-          openssl aes-256-cbc -salt -a -d -in token.pickle.enc -out token.pickle -pass pass:$SECRET_KEY -pbkdf2
-
-      - name: Decrypt service_key.json
-        env:
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-        run: |
-          openssl aes-256-cbc -salt -a -d -in service_key.json.enc -out service_key.json -pass pass:$SECRET_KEY -pbkdf2
-
-      - name: Decrypt lab_members.json
+      - name: Decrypt credentials and roster
         env:
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
           SECRET_KEY_LAB: ${{ secrets.SECRET_KEY_LAB }}
         run: |
-          openssl aes-256-cbc -salt -a -d -in lab_members.json.enc -out lab_members.json -pass pass:${SECRET_KEY_LAB:-$SECRET_KEY} -pbkdf2
+          for f in client_secret.json token.pickle service_key.json; do
+            openssl aes-256-cbc -salt -a -d -in "$f.enc" -out "$f" -pass env:SECRET_KEY -pbkdf2
+          done
+          export LAB_KEY="${SECRET_KEY_LAB:-$SECRET_KEY}"
+          openssl aes-256-cbc -salt -a -d -in lab_members.json.enc -out lab_members.json -pass env:LAB_KEY -pbkdf2
 
       - name: Run the lab manager script
         env:
           GMAIL_USERNAME: ${{ secrets.GMAIL_USERNAME }}
           GMAIL_PASSWORD: ${{ secrets.GMAIL_PASSWORD }}
           SLACK_TOKEN: ${{ secrets.SLACK_TOKEN }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
           ONENOTE_LCD: ${{ secrets.ONENOTE_LCD }}
-          PRESENTATION_DAY: ${{ secrets.PRESENTATION_DAY }}
           PRESENTATION_TIME: ${{ secrets.PRESENTATION_TIME }}
           MAINTENANCE_DAY: ${{ secrets.MAINTENANCE_DAY }}
           LOCATION: ${{ secrets.LOCATION }}
-          SEND_PRESENTATION_REMINDERS: ${{ secrets.SEND_PRESENTATION_REMINDERS }}
+          SLACK_CHANNEL: ${{ secrets.SLACK_CHANNEL }}
+          SCHEDULE_SHEET_ID: ${{ secrets.SCHEDULE_SHEET_ID }}
           FORCE_MAINTENANCE_REMINDER: ${{ github.event.inputs.force_maintenance || 'false' }}
-        run: |
-          python main.py
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: python main.py
 
-      - name: Check for changes
-        id: changes
+      # Runs even if a reminder failed, so the ones that did go out are recorded and never re-sent.
+      - name: Commit duty tracker
+        if: always() && github.event.inputs.dry_run != 'true'
         run: |
-          git diff --exit-code || echo "has_changes=true" >> $GITHUB_ENV
-
-      - name: Commit and push if there are changes
-        if: env.has_changes == 'true'
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
+          git diff --quiet -- duty_tracker.json && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add duty_tracker.json
-          git commit -m "Updating the duty_tracker.json - $(date)"
-          git push
-        env:
-          GIT_AUTHOR_EMAIL: action@github.com
-          GIT_COMMITTER_EMAIL: action@github.com
-          GIT_HTTPS_USERNAME: shanto268 # update this
-          GIT_HTTPS_PASSWORD: ${{secrets.GH_BOT}} # update this
+          git commit -m "Update duty_tracker.json - $(TZ=America/Los_Angeles date +%F)"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin HEAD:"$GITHUB_REF_NAME"

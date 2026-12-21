@@ -10,6 +10,6 @@ class SlackNotifier:
         headers = {'Authorization': f'Bearer {self.token}'}
         payload = {'channel': channel, 'text': message}
 
-        response = requests.post(url, headers=headers, data=payload)
+        response = requests.post(url, headers=headers, data=payload, timeout=30)
         if not response.json().get("ok"):
             raise Exception(f"Error sending message to Slack: {response.json()}")

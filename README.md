@@ -1,188 +1,140 @@
 # LFL Lab Manager
 
-This project serves as a lab manager for the [Levenson-Falk Lab](https://dornsife.usc.edu/lfl/) at USC. It automates reminders for maintenance, snacks, and manages lab meeting schedules through emails, Slack, and Google Calendar.
+Reminder bot for the [Levenson-Falk Lab](https://dornsife.usc.edu/lfl/) at USC. It runs once a day on GitHub Actions (around 7 AM Pacific, often a few hours late; that's fine) and sends:
 
-# Table of Contents
+| Reminder | When | Who gets it |
+|---|---|---|
+| **Presentation** | 7 days before each meeting listed in the [schedule sheet](https://docs.google.com/spreadsheets/d/1kQLwEUeWv7ywb9sl01XvSfcxGhOenPjpi5FYH4eUAkw) | The speaker, by email and calendar invite |
+| **Lab Citizen Day / no meeting** | 7 days before | Slack `#lfl-general-exclusive`; a Citizen Day calendar event goes to everyone |
+| **Snacks** | The day before a meeting that has a talk | Next person in the rotation, excluding undergrads |
+| **Lab maintenance** | Every `MAINTENANCE_DAY` (Friday) | Next PhD student or post-doc, with the checklist and a Mon–Fri calendar block |
 
-- [LFL Lab Manager](#lfl-lab-manager)
-  - [Project Structure](#project-structure)
-  - [Setup and Operation](#setup-and-operation)
-    - [Local Setup](#local-setup)
-    - [GitHub Actions Setup](#github-actions-setup)
-    - [PythonAnywhere Setup](#pythonanywhere-setup)
-    - [Handling Authentication](#handling-authentication)
-    - [Mac Setup for Scheduled Execution](#mac-setup-for-scheduled-execution)
-- [mm_calendar.py Overview](#mm_calendarpy-overview)
-  - [Features](#features)
-  - [Usage](#usage)
-  - [Setup](#setup)
-- [Security](#security)
+Each reminder is logged in `duty_tracker.json`, which the bot commits back to the repo. That way nothing is sent twice, and a run that GitHub skips is caught up the next day.
 
-## Project Structure
+**Admins** are the emails in the `ADMIN_EMAIL` secret, currently Saikat and Malida. They get an email when something breaks or the schedule needs attention.
 
-- `.github/`: Contains GitHub workflows for automation.
-- `calendar_manager.py`: Manages Google Calendar integration.
-- `config_loader.py`: Loads configuration from JSON files.
-- `email_notifier.py`: Handles email notifications.
-- `main.py`: The main script for managing notifications.
-- `slack_notifier.py`: Manages Slack notifications.
-- `duty_tracker.json`: Tracks the rotation of lab duties.
-- `trigger.sh`: Script for running `main.py` in a scheduled manner.
-- `check_and_trigger.sh`: Checks for missed executions and triggers `main.py` if needed.
-- `markers/`: Directory where the marker file emissions are stored.
--
+---
 
-## Setup and Operation
+## Common tasks
 
-### Local Setup
+### Start a new semester or change the schedule
 
-1. **Install Dependencies:**
-   Install the necessary dependencies from `requirements.txt`.
+Edit the [schedule sheet](https://docs.google.com/spreadsheets/d/1kQLwEUeWv7ywb9sl01XvSfcxGhOenPjpi5FYH4eUAkw). The bot reads it every run, so no code change is needed.
 
-   ```bash
-   python -m pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
+- Add a block with a `Date | Speaker | Topic (optional)` header, then one row per meeting. Blank rows between blocks are fine.
+- **The meeting weekday comes from the dates you type**, so Monday one semester and Tuesday the next just works. Use `1/12/27` or `1/12/2027`.
+- **Speaker** can be:
+  - a person's first name, full name, or a `nickname` from the roster, such as `Liz`. Several people: `Liz & Leo`.
+  - `Lab Citizen Day`.
+  - anything containing `Holiday`, `March Meeting`, `No meeting` or `Cancel`, which means no meeting that week.
+- Leave Speaker blank for a date that isn't decided yet. The bot ignores the row.
 
-2. **Set Up Environment Variables:**
-   Set up environment variables for Gmail, Slack, and Google Calendar credentials.
+If the sheet has no future dates, the admins get a weekly email asking for the next semester. If a speaker's name doesn't match anyone in the roster, the admins get an email and no reminder is sent. Fix the roster (below), and the reminder goes out on the next run.
 
-   ```bash
-   export GMAIL_USER=<email>
-   export GMAIL_PASSWORD=<password>
-   export SLACK_TOKEN=<token>
-   ```
+### Change the meeting time, room, maintenance day, Slack channel or admins
 
-3. **Generate and Encrypt Sensitive Files:**
-   Move or generate the `client_secret.json`, `token.pickle`, `service_key.json`, and `lab_members.json` files locally. Encrypt these files using the following commands:
-
-   ```bash
-   openssl aes-256-cbc -salt -a -e -in client_secret.json -out client_secret.json.enc -pass pass:$SECRET_KEY -pbkdf2
-   openssl aes-256-cbc -salt -a -e -in token.pickle -out token.pickle.enc -pass pass:$SECRET_KEY -pbkdf2
-   openssl aes-256-cbc -salt -a -e -in service_key.json -out service_key.json.enc -pass pass:$SECRET_KEY -pbkdf2
-   openssl aes-256-cbc -salt -a -e -in lab_members.json -out lab_members.json.enc -pass pass:$SECRET_KEY -pbkdf2
-   ```
-
-4. **Commit Encrypted Files to Repository:**
-   Commit and push the encrypted files (`*.enc`) to your repository.
-
-5. Run the following command to set up Git hooks:
+These are GitHub secrets. Go to **Settings → Secrets and variables → Actions** in this repo and edit the value. Or use the [`gh` CLI](https://cli.github.com/):
 
 ```bash
-./scripts/setup-hooks.sh
+gh secret set PRESENTATION_TIME -R LFL-Lab/lab_manager -b "1:00 PM"
+gh secret set LOCATION          -R LFL-Lab/lab_manager -b "SSC 319"
+gh secret set MAINTENANCE_DAY   -R LFL-Lab/lab_manager -b "Friday"
+gh secret set ADMIN_EMAIL       -R LFL-Lab/lab_manager -b "a@usc.edu, b@usc.edu"
 ```
 
-### GitHub Actions Setup
+### Add or remove a lab member
 
-1. **Create GitHub Secrets:**
-   Go to your GitHub repository settings, navigate to `Secrets and variables` -> `Actions`, and add the following secrets:
+The roster lives in `lab_members.json`. It contains emails, so only the encrypted copy `lab_members.json.enc` is committed. You need the roster key, which is the value of the `SECRET_KEY_LAB` secret; ask an admin.
 
-   - `SECRET_KEY`: Your encryption password.
-   - `GMAIL_USER`: Your Gmail username.
-   - `GMAIL_PASSWORD`: Your Gmail password.
-   - `SLACK_TOKEN`: Your Slack token.
-   - `GH_BOT`: Your GitHub PAT with at least `repo` scopes enabled.
+```bash
+git clone https://github.com/LFL-Lab/lab_manager.git && cd lab_manager
+read -rs "LAB_KEY?Roster key: " && export LAB_KEY     # zsh (macOS). In bash: read -rsp "Roster key: " LAB_KEY && export LAB_KEY
 
-2. **Create GitHub Actions Workflow:**
-   Create a workflow file in `.github/workflows/main.yml`. Check the [GitHub Actions workflow](.github/workflows/main.yml) in this repository for reference.
+# decrypt
+openssl aes-256-cbc -d -a -pbkdf2 -in lab_members.json.enc -out lab_members.json -pass env:LAB_KEY
 
-   The idea is to decrypt the sensitive files, set up the environment variables, and run the script using the decrypted files.
+# ...edit lab_members.json...
 
-**Ensure that "Read and write permissions" are enabled in Settings -> Actions -> General -> Workflow permissions:**
+# re-encrypt, commit, push
+openssl aes-256-cbc -salt -a -e -pbkdf2 -in lab_members.json -out lab_members.json.enc -pass env:LAB_KEY
+git add lab_members.json.enc && git commit -m "Update lab roster" && git push
+```
 
-### PythonAnywhere Setup
+Never commit `lab_members.json` itself; `.gitignore` blocks it. Optionally, run `./scripts/setup_hooks.sh` once: it adds a pre-commit hook that re-encrypts the roster for you whenever you edit it.
 
-1. **Upload Script Files:**
-   Upload the script files and encrypted JSON files (`*.enc`) to PythonAnywhere.
+Entry format (the key and `id` must match and must be unique; don't reuse an old id):
 
-2. **Set Up Scheduled Task:**
-   Set up a scheduled task to run `main.py` daily at 7 AM using cron.
+```json
+"11": {"id": "11", "name": "Jane Doe", "nickname": "JD", "email": "jdoe@usc.edu", "role": "PhD Student"}
+```
 
-   ```bash
-   0 7 * * * /home/<username>/lfl-lab-manager/venv/bin/python /home/<username>/lfl-lab-manager/main.py
-   ```
+- `role` decides the duties. `PhD Student` and `Post-Doc` do maintenance. Everyone except `Undergraduate Student` does snacks. `PI` only presents.
+- `nickname` is optional. It can be a string or a list such as `["Lio", "Lionel"]`. Add one when the sheet uses a name other than the person's first name.
 
-3. **Upload and Decrypt Sensitive Files:**
-   Ensure `client_secret.json` and `token.pickle` are safely uploaded and handled. You may need to decrypt these files on PythonAnywhere before running your script.
+### Re-send a missed maintenance reminder, or test without sending anything
 
-### Handling Authentication
+Go to **Actions → LFL Lab Manager → Run workflow**:
 
-- The script checks the validity of `token.pickle`.
-- If re-authentication is required, it sends an email notification.
-- Manually update `token.pickle` on PythonAnywhere after re-authenticating locally.
+- `force_maintenance: true` sends this week's maintenance reminder now.
+- `dry_run: true` prints every email, Slack post and calendar event it *would* send, without sending or saving anything. Use it after any change.
 
----
+### Change the maintenance checklist or email wording
 
-This updated blurb provides comprehensive instructions for setting up and running your workflow both locally and in the cloud using GitHub Actions and PythonAnywhere.
-
-### Mac Setup for Scheduled Execution
-
-For Mac users, a method is provided to ensure `trigger.sh` runs even if the Mac is asleep at the scheduled time:
-
-1. **Marker System**: The `trigger.sh` script creates a daily marker file upon successful execution, indicating the script has run for that day.
-
-2. **Missed Execution Check**: `check_and_trigger.sh` checks for the presence of this marker file. If it's missing (indicating a missed execution), it runs `trigger.sh`.
-
-3. **`launchd` Daemon**: A `launchd` service is set up to run `check_and_trigger.sh` every time the Mac wakes up, ensuring missed executions are caught.
-
-   - Create `com.user.checkandtrigger.plist` in `~/Library/LaunchAgents/` with the following content:
-     ```xml
-     <?xml version="1.0" encoding="UTF-8"?>
-     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-     <plist version="1.0">
-     <dict>
-         <key>Label</key>
-         <string>com.user.checkandtrigger</string>
-         <key>ProgramArguments</key>
-         <array>
-             <string>/path/to/check_and_trigger.sh</string>
-         </array>
-         <key>WatchPaths</key>
-         <array>
-             <string>/var/log/powermanagement</string>
-         </array>
-         <key>RunAtLoad</key>
-         <true/>
-     </dict>
-     </plist>
-     ```
-   - Load the `launchd` job:
-     ```bash
-     launchctl load ~/Library/LaunchAgents/com.user.checkandtrigger.plist
-     ```
-
-**Note**: For security, never store sensitive information like lab members' details and service keys in the repository.
+Edit `MAINTENANCE_STEPS`, `SAFETY_REMINDERS` or the message text in `main.py`, then push. Run the tests first (see below).
 
 ---
 
-## mm_calendar.py Overview
+## When the bot emails "Lab Notification System Error"
 
-The `mm_calendar.py` script automates the creation of calendar events based on a list of presentations from the APS March Meeting.
+Open the failed run under the **Actions** tab to see the full log. Common causes:
 
-### Features
+| Error mentions | Fix |
+|---|---|
+| `token.pickle` / `invalid_grant` / expired or revoked | The Google Calendar login expired. On your own computer, run `python main.py` once. A browser opens; sign in as the **lab bot Google account**. Then re-encrypt with `SECRET_KEY` and push: `openssl aes-256-cbc -salt -a -e -pbkdf2 -in token.pickle -out token.pickle.enc -pass pass:$SECRET_KEY`. You also need the decrypted `client_secret.json` (same key, `-d` instead of `-e`). |
+| `The caller does not have permission` (Sheets) | The schedule sheet isn't shared with the bot. Share it (Viewer) with the `client_email` in `service_key.json` (`lfl-59@lfl-meeting-scheduler.iam.gserviceaccount.com`). |
+| `SMTPAuthenticationError` | The Gmail app password changed. Make a new one for the bot Gmail account and update `GMAIL_PASSWORD`. |
+| Slack `invalid_auth` / `not_in_channel` | Update `SLACK_TOKEN`, or invite the bot to the channel. |
+| `bad decrypt` in the "Decrypt" step | A file was encrypted with the wrong key. Re-encrypt it with the key in `SECRET_KEY_LAB` (roster) or `SECRET_KEY` (everything else). |
 
-- Extracts presentation details from provided APS URLs.
-- Automatically creates Google Calendar events with extracted details.
-- Authenticates with Google Calendar API to manage calendar events.
-
-### Usage
-
-1. Ensure Google Calendar API credentials are set up and `credentials.json` is available.
-2. Populate `url_list` in `mm_calendar.py` with APS meeting URLs to schedule.
-3. Run `mm_calendar.py` to authenticate and create events in the specified Google Calendar.
-
-### Setup
-
-Follow the local setup instructions for environment variables and authentication as described in the [Setup and Operation](#setup-and-operation) section. Ensure `MM_calendar_ID` and `MM_TIMEZONE` are correctly set in your environment or `.env` file to match your Google Calendar settings.
-
-**Important**: Keep `token.pickle` and `credentials.json` secure and update them as needed to maintain access to the Google Calendar API.
-
-For detailed steps on handling authentication and deploying the script, refer to the [Handling Authentication](#handling-authentication) section.
+A failure in one reminder doesn't block the others. The ones that did go out are still recorded.
 
 ---
 
-## Security
+## Setup reference
 
-Sensitive information is handled securely, and environment variables are used to store credentials.
+### Secrets
 
-**Remember to keep the `token.pickle` and `client_secret.json` files secure and handle them carefully during deployment and updates.**
+| Secret | Purpose |
+|---|---|
+| `SECRET_KEY` | Decrypts `client_secret.json.enc`, `token.pickle.enc` and `service_key.json.enc` |
+| `SECRET_KEY_LAB` | Decrypts `lab_members.json.enc` (falls back to `SECRET_KEY`) |
+| `GMAIL_USERNAME`, `GMAIL_PASSWORD` | The bot's Gmail account and its app password |
+| `SLACK_TOKEN` | Slack bot token |
+| `ADMIN_EMAIL` | Comma-separated emails that get error and schedule alerts |
+| `ONENOTE_LCD` | Link to the Lab Citizen Day to-do list, included in the Slack notice |
+| `PRESENTATION_TIME`, `LOCATION`, `MAINTENANCE_DAY` | Optional. Default `12:00 PM`, `SSC 319`, `Friday` |
+| `SLACK_CHANNEL`, `SCHEDULE_SHEET_ID` | Optional. Default `#lfl-general-exclusive` and the sheet linked above |
+
+GitHub never shows a secret's value again after it's saved, so admins should keep `SECRET_KEY` and `SECRET_KEY_LAB` in the lab's password manager.
+
+Under **Settings → Actions → General → Workflow permissions**, "Read and write permissions" must be on so the bot can commit `duty_tracker.json`.
+
+### Files
+
+| File | What it is |
+|---|---|
+| `main.py` | All reminder logic, plus the maintenance checklist |
+| `schedule_sheet.py` | Reads the schedule sheet and matches speakers to the roster |
+| `calendar_manager.py`, `email_notifier.py`, `slack_notifier.py` | Google Calendar, Gmail and Slack wrappers |
+| `duty_tracker.json` | Rotation position and log of sent reminders. Managed by the bot; don't hand-edit unless fixing the rotation. |
+| `*.enc` | Encrypted credentials and roster |
+| `tests/` | Unit tests; the workflow runs them before every run |
+| `mm_calendar.py` | Separate helper, not part of the daily run. It creates calendar events from APS March Meeting talk URLs: fill in `url_list`, set `MM_calendar_ID` and `MM_TIMEZONE` in `.env`, and run it. |
+
+### Running locally
+
+```bash
+pip install -r requirements.txt                 # Python 3.10+
+python -m unittest discover -s tests            # no credentials needed
+DRY_RUN=true python main.py                     # needs decrypted service_key.json and lab_members.json
+```

@@ -1,412 +1,354 @@
 """
-This script is used to send reminders to lab members about their duties.
-The script is run every day at 7:00 AM PST.
+Sends LFL lab reminders: group meeting presentations (from the schedule
+Google Sheet), weekly lab maintenance, and snacks. Runs once a day from
+GitHub Actions; every reminder is recorded in duty_tracker.json so a late
+or repeated run never sends twice.
 """
-import base64
-import calendar
 import json
 import os
-import subprocess
 import sys
 import traceback
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-import holidays
-
-from calendar_manager import CalendarManager
 from config_loader import ConfigLoader
 from email_notifier import EmailNotifier
+from schedule_sheet import CITIZEN, NO_MEETING, TALK, UNKNOWN, fetch_rows, parse_schedule
 from slack_notifier import SlackNotifier
 
 __author__ = "Sadman Ahmed Shanto"
-__email__ = "shanto@usc.edu"
+
+LA = ZoneInfo("America/Los_Angeles")
+TRACKER_FILE = "duty_tracker.json"
+DEFAULT_SHEET_ID = "1kQLwEUeWv7ywb9sl01XvSfcxGhOenPjpi5FYH4eUAkw"
+REMINDER_LEAD_DAYS = 7
+SENT_RETENTION_DAYS = 60
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 MEETING_SIGNATURE = "\n\nLooking Forward to it 🤩,\nLFL Bot."
 SERVICE_SIGNATURE = "\n\nThank you for your service 🫡,\nLFL Bot."
 
-def create_reminder(instruction):
-    check_symbol = "-"
-    # check_symbol = "-"
-    return "{} {}\n".format(check_symbol, instruction)
+MAINTENANCE_STEPS = [
+    "Please schedule a Liquid Nitrogen Fill Up with Jivin (jseward@usc.edu) and refill our tank",
+    "Purchase any outstanding item left on the Purchasing Wish list",
+    "After you purchase something put it on the #purchasing channel",
+    "Check Lab Inventory: napkins, water filters, gloves, masks, printing supply, compressed air",
+    "Check Chemical Inventory",
+    "Assess Water Filter Status",
+    "Check cooling water temperature and pressure",
+    "Fill up traps and dewars with LN2",
+    "General Cleanup of the Lab (call people out if needed)",
+    "Monitor waste labels and complete them if they are missing any information",
+    "Issue a Waste Pick Up Request with EH&S if Accumulation Date on a label is almost 9 months or if you need to dispose of the waste ASAP",
+    "Version Control and Back Up Code Base on GitHub",
+]
 
-def create_step(reminder):
-    check_symbol = "☐"
-    # check_symbol = "-"
-    return "{} {}\n".format(check_symbol, reminder)
-
-def get_header(name, date_maintenance):
-    header = "Hi {},\n\nThis is a reminder that next week it is your turn to do the LFL Lab Maintenance. Please refer to the following checklist.\n\n".format(name)
-    return header
-
-def get_signature(bot_name="LFL Bot"):
-    salute = "🫡 "
-    # salute = ""
-    return "\n\nThank you for your service {},\n{}".format(salute, bot_name)
-
-def get_reminders(reminders_list):
-    reminders = []
-    for reminder_string in reminders_list:
-        reminders.append(create_reminder(reminder_string))
-    prompt = "\n\nSome safety considerations from EH&S:\n"
-    reminders = "".join(reminders)
-    return prompt + reminders + "\n"
-
-def create_email_content(name, date_maintenance, instructions, reminders, bot_name="LFL Bot"):
-    header = get_header(name, date_maintenance)
-    steps = []
-    for instruction in instructions:
-        steps.append(create_step(instruction))
-    body = "".join(steps)
-    reminders = get_reminders(reminders)
-    signature = get_signature(bot_name)
-    return header + body + reminders + signature
-
-def chosen_day(day_name):
-    days = {
-        "Monday": 0,
-        "Tuesday": 1,
-        "Wednesday": 2,
-        "Thursday": 3,
-        "Friday": 4,
-        "Saturday": 5,
-        "Sunday": 6
-    }
-    return days.get(day_name, -1)  # Returns -1 if the day name is not valid
-
-def get_decoded_service_key(base64_key):
-    if base64_key:
-        decoded_key = base64.b64decode(base64_key).decode('utf-8')
-        return json.loads(decoded_key)
-    else:
-        raise ValueError("GOOGLE_CALENDAR_SERVICE_KEY is not set or is invalid")
-
-def load_google_service_key(file_path):
-        try:
-            with open(file_path, 'r') as file:
-                return json.load(file)
-        except Exception as e:
-            raise ValueError(f"Failed to load Google service key: {e}")
+SAFETY_REMINDERS = [
+    "🌳 Wear O2 monitor while doing LN2 fill up",
+    "🚪 Keep Back Room Door open while doing LN2 fill up",
+    "🪤 Don't position yourself such that you are trapped by the dewar",
+    "👖 Wear full pants on Lab Maintenance Day",
+    "🚫 Don't reuse gloves",
+    "🦠 Don't touch non-contaminated items with gloves",
+    "🧤 Wear thermal gloves when working with LN2",
+    "🥼🥽 Wear safety coat and goggles",
+    "👥 Use the buddy system if not comfortable doing a task alone",
+]
 
 
+def maintenance_email(name):
+    steps = "".join(f"☐ {s}\n" for s in MAINTENANCE_STEPS)
+    safety = "".join(f"- {s}\n" for s in SAFETY_REMINDERS)
+    return (
+        f"Hi {name},\n\nThis is a reminder that next week it is your turn to do the LFL Lab Maintenance. "
+        f"Please refer to the following checklist.\n\n{steps}"
+        f"\n\nSome safety considerations from EH&S:\n{safety}" + SERVICE_SIGNATURE
+    )
+
+
+def first_name(member):
+    words = [w for w in member["name"].split() if w.lower().rstrip(".") not in ("dr", "prof", "professor")]
+    return words[0] if words else member["name"]
+
+
+def admin_emails():
+    return [e.strip() for e in os.environ.get("ADMIN_EMAIL", "").split(",") if e.strip()]
+
+
+def env_flag(name):
+    return os.environ.get(name, "false").strip().lower() == "true"
 
 
 class LabNotificationSystem:
-    def __init__(self, presentation_day, presentation_time, maintenance_day, location, send_presentation_reminders, force_maintenance_reminder):
-        self.lab_members = ConfigLoader('lab_members.json').load_config()
-        self.gmail_username = os.environ.get('GMAIL_USERNAME')
-        self.gmail_password = os.environ.get('GMAIL_PASSWORD')
-        self.slack_token = os.environ.get('SLACK_TOKEN')
-        self.google_calendar_service_key = load_google_service_key('service_key.json')
+    def __init__(self, dry_run=False):
+        self.dry_run = dry_run
+        self.today = datetime.now(LA).date()
+        self.lab_members = ConfigLoader("lab_members.json").load_config()
+        self.tracker = self.load_tracker()
+        self.errors = []
+        self._schedule = None
 
+        self.presentation_time = os.environ.get("PRESENTATION_TIME") or "12:00 PM"
+        self.location = os.environ.get("LOCATION") or "SSC 319"
+        self.slack_channel = os.environ.get("SLACK_CHANNEL") or "#lfl-general-exclusive"
+        self.sheet_id = os.environ.get("SCHEDULE_SHEET_ID") or DEFAULT_SHEET_ID
+        self.sheet_range = os.environ.get("SCHEDULE_SHEET_RANGE") or "A:C"
+        self.force_maintenance = env_flag("FORCE_MAINTENANCE_REMINDER")
+        maintenance_day = os.environ.get("MAINTENANCE_DAY") or "Friday"
+        if maintenance_day not in WEEKDAYS:
+            raise ValueError(f"MAINTENANCE_DAY must be one of {WEEKDAYS}, got {maintenance_day!r}")
+        self.maintenance_day = WEEKDAYS.index(maintenance_day)
 
-        self.maintenance_day = chosen_day(maintenance_day)
-        self.presentation_day = chosen_day(presentation_day)
-        self.presentation_time = presentation_time
-        self.location = location
-        self.us_holidays = holidays.US()
-        self.presentation_reminders_enabled = send_presentation_reminders
-        self.force_maintenance_reminder = force_maintenance_reminder
+        self.email_notifier = EmailNotifier(os.environ.get("GMAIL_USERNAME"), os.environ.get("GMAIL_PASSWORD"))
+        self.slack_notifier = SlackNotifier(os.environ.get("SLACK_TOKEN"))
+        self.calendar_manager = None
+        if not dry_run:
+            from calendar_manager import CalendarManager
+            self.calendar_manager = CalendarManager()
 
-
-        self.email_notifier = EmailNotifier(self.gmail_username, self.gmail_password)
-        self.calendar_manager = CalendarManager(self.email_notifier)
-        self.slack_notifier = SlackNotifier(self.slack_token)
+    # ---------- plumbing ----------
 
     def run(self):
         print("=====================================")
-        print("Running the lab notification system...")
-        print(f"Date: {date.today()} | Time: {datetime.now().strftime('%H:%M:%S')} | OS: {os.name}")
+        print(f"Lab notification system | {self.today} (America/Los_Angeles) | dry_run={self.dry_run}")
         print("=====================================")
-        print("Handling Presentation reminders...")
-        self.send_presentation_reminders()
-        print("Handling Lab maintenance reminders...")
-        self.send_lab_maintenance_reminders()
-        print("Handling Lab snacks reminders...")
-        self.send_lab_snacks_reminders()
-        print("=====================================")
-        print("\n")
+        self.step("presentation", self.send_presentation_reminders)
+        self.step("maintenance", self.send_lab_maintenance_reminders)
+        self.step("snacks", self.send_lab_snacks_reminders)
+        self.save_tracker()
+        return self.errors
 
-    def get_next_member(self, members, current_member_id):
-        current_member = next((m for m in members if m['id'] == current_member_id), members[0] if members else None)
-        if not current_member or current_member not in members:
-            return members[0]['id'] if members else None
-        current_index = members.index(current_member)
-        next_index = (current_index + 1) % len(members)
-        return members[next_index]['id']
+    def step(self, name, func):
+        print(f"Handling {name} reminders...")
+        try:
+            func()
+        except Exception:
+            print(f"Error in {name} step:\n{traceback.format_exc()}")
+            self.errors.append(f"[{name}]\n{traceback.format_exc()}")
 
-    def update_duty_tracker(self, duty_type, next_member_id):
-        with open('duty_tracker.json', 'r') as file:
-            tracker = json.load(file)
-        tracker[duty_type] = next_member_id
-        with open('duty_tracker.json', 'w') as file:
-            json.dump(tracker, file, indent=4)
+    def load_tracker(self):
+        with open(TRACKER_FILE) as f:
+            tracker = json.load(f)
+        tracker.pop("presentation", None)  # presenters now come from the schedule sheet
+        tracker.setdefault("sent", [])
+        return tracker
 
-    def is_there_meeting_next_week(self, today):
-        # Check if next week today is a national holiday
-        today = today + timedelta(days=7)
-        if today in self.us_holidays:
-            self.slack_notifier.send_message('#lfl-general-exclusive', f"Reminder: No lab meeting next week due to a national holiday - {self.us_holidays.get(today)}")
-            return True
-        # Check if today is the first presentation day of the month
-        elif today.day == self.presentation_day:
-            self.slack_notifier.send_message('#lfl-general-exclusive', "Reminder: Today is 'Lab Citizen Day'")
-            return True
-        # All else case
-        else:
-            return False
+    def save_tracker(self):
+        cutoff = self.today - timedelta(days=SENT_RETENTION_DAYS)
+        self.tracker["sent"] = sorted(
+            k for k in set(self.tracker["sent"]) if date.fromisoformat(k.split(":", 1)[1]) >= cutoff
+        )
+        if self.dry_run:
+            print(f"[dry run] tracker would be: {self.tracker}")
+            return
+        with open(TRACKER_FILE, "w") as f:
+            json.dump(self.tracker, f, indent=4)
+            f.write("\n")
 
-    def holiday_next_week(self):
-        # Check if next week today is a national holiday
-        next_week = datetime.today() + timedelta(days=7)
-        if next_week in self.us_holidays:
-            self.slack_notifier.send_message('#lfl-general-exclusive', f"Reminder: No lab meeting next week due to a national holiday - {self.us_holidays.get(next_week)}")
-            return True
-        else:
-            return False
+    def already_sent(self, key):
+        return key in self.tracker["sent"]
+
+    def mark_sent(self, key):
+        self.tracker["sent"].append(key)
+
+    def email(self, recipients, subject, message):
+        if self.dry_run:
+            print(f"[dry run] email to {recipients}: {subject}\n{message}\n")
+            return
+        self.email_notifier.send_email(recipients, subject, message)
+
+    def slack(self, message):
+        if self.dry_run:
+            print(f"[dry run] slack {self.slack_channel}: {message}")
+            return
+        self.slack_notifier.send_message(self.slack_channel, message)
+
+    def calendar_event(self, title, day, attendees, description=""):
+        if self.dry_run:
+            print(f"[dry run] calendar event '{title}' on {day} at {self.presentation_time} for {attendees}")
+            return
+        self.calendar_manager.create_timed_event(
+            title=title, date=day, start_time_str=self.presentation_time,
+            attendees=attendees, location=self.location, description=description,
+        )
+
+    def alert_admins(self, subject, message):
+        admins = admin_emails()
+        if not admins:
+            print(f"ADMIN_EMAIL not set; would have sent '{subject}':\n{message}")
+            return
+        self.email(admins, subject, message)
+
+    def schedule(self):
+        if self._schedule is None:
+            with open("service_key.json") as f:
+                service_key = json.load(f)
+            rows = fetch_rows(self.sheet_id, service_key, self.sheet_range)
+            self._schedule = parse_schedule(rows, list(self.lab_members.values()))
+        return self._schedule
+
+    # ---------- presentations ----------
 
     def send_presentation_reminders(self):
-        today = date.today()
-        next_monday = today + timedelta(days=(7 - today.weekday() or 7))
-        lab_citizen_day_td_link = os.environ.get("ONENOTE_LCD")
+        schedule = self.schedule()
+        horizon = self.today + timedelta(days=REMINDER_LEAD_DAYS)
+        for day in sorted(d for d in schedule if self.today < d <= horizon):
+            meeting = schedule[day]
+            key = f"meeting:{day}"
+            if meeting.kind == UNKNOWN:
+                self.alert_unknown_speaker(meeting)
+                continue
+            if self.already_sent(key):
+                continue
+            {TALK: self.remind_talk, CITIZEN: self.announce_citizen_day, NO_MEETING: self.announce_no_meeting}[meeting.kind](meeting)
+            self.mark_sent(key)
 
-        # Check if today is the presentation day
-        if today.weekday() == self.presentation_day:
-            # Check if next Monday is the first Monday of the next month
-            if (next_monday.month != today.month) and (next_monday.day <= 7):
-                self.slack_notifier.send_message(
-                    '#lfl-general-exclusive',
-                    f"Reminder: No lab meeting next week, we will have a Lab Citizen Day on {next_monday}. Don't know what to do?\nRefer to\n{lab_citizen_day_td_link}"
+        if not any(d > self.today for d in schedule):
+            week = self.today - timedelta(days=self.today.weekday())
+            key = f"schedule-empty:{week}"
+            if not self.already_sent(key):
+                self.alert_admins(
+                    "LFL Bot: presentation schedule has no upcoming dates",
+                    "The group meeting schedule sheet has no dates after today, so no presentation reminders "
+                    f"will go out. Please add the next semester's block:\n"
+                    f"https://docs.google.com/spreadsheets/d/{self.sheet_id}\n\nLFL Bot.",
                 )
+                self.mark_sent(key)
 
-                pres_date = today + timedelta(days=7)
+    def remind_talk(self, meeting):
+        when = f"{meeting.day:%A, %B %d} at {self.presentation_time} in {self.location}"
+        topic = f"\nTopic: {meeting.topic}" if meeting.topic else ""
+        names = [m["name"] for m in meeting.presenters]
+        print(f"Presentation on {meeting.day} by {', '.join(names)}")
+        for presenter in meeting.presenters:
+            others = [first_name(m) for m in meeting.presenters if m is not presenter]
+            together = f" together with {', '.join(others)}" if others else ""
+            self.email(
+                [presenter["email"]],
+                "LFL Lab Meeting Presentation",
+                f"Hello {first_name(presenter)},\n\nYou are scheduled to present{together} at next week's lab meeting "
+                f"on {when}.{topic}" + MEETING_SIGNATURE,
+            )
+        self.calendar_event(
+            "Group Meeting Presentation by " + ", ".join(names),
+            meeting.day,
+            [m["email"] for m in meeting.presenters],
+            description=meeting.topic,
+        )
 
-                try:
-                    self.calendar_manager.create_timed_event(
-                        title="Lab Citizen Day",
-                        date=pres_date,
-                        start_time_str=self.presentation_time,
-                        attendees=self.get_all_member_emails(),
-                        location=self.location,
-                    )
-                except Exception as e:
-                    print(f"Error creating Lab Citizen Day event: {e}")
-            else:
-                self.send_presentation_reminder_email()
-        else:
-            print("No presentation reminders today")
-    
-    def send_presentation_reminder_email(self):
-        today = datetime.today()
-        tracker = self.load_duty_tracker()
+    def announce_citizen_day(self, meeting):
+        print(f"Lab Citizen Day on {meeting.day}")
+        link = os.environ.get("ONENOTE_LCD")
+        guide = f" Don't know what to do?\nRefer to\n{link}" if link else ""
+        self.slack(f"Reminder: No lab meeting next week, we will have a Lab Citizen Day on {meeting.day:%A, %B %d}.{guide}")
+        self.calendar_event("Lab Citizen Day", meeting.day, [m["email"] for m in self.lab_members.values()])
 
-        if self.holiday_next_week():
-            print("No lab meeting next week due to a national holiday")
-        else:
-            print("tracker: ", tracker)
-            current_presenter_id = tracker.get('presentation', None)
-            presenters, next_presenter_id, is_group_presentation = self.get_next_presenter(current_presenter_id)
+    def announce_no_meeting(self, meeting):
+        reason = meeting.speaker + (f" ({meeting.topic})" if meeting.topic else "")
+        print(f"No meeting on {meeting.day}: {reason}")
+        self.slack(f"Reminder: No lab meeting on {meeting.day:%A, %B %d} - {reason}")
 
-            pres_date = today + timedelta(days=7)
+    def alert_unknown_speaker(self, meeting):
+        key = f"unknown-speaker:{meeting.day}"
+        if self.already_sent(key):
+            return
+        print(f"Unknown speaker(s) on {meeting.day}: {meeting.unmatched}")
+        self.alert_admins(
+            "LFL Bot: unknown speaker in presentation schedule",
+            f"The schedule lists '{meeting.speaker}' for {meeting.day:%A, %B %d}, but I can't match "
+            f"{', '.join(repr(n) for n in meeting.unmatched)} to anyone in lab_members.json, so no reminder was sent.\n\n"
+            "Fix: add the person to lab_members.json (or add a \"nickname\" to an existing member), re-encrypt it, "
+            "and push. The reminder goes out on the next run.\n\nLFL Bot.",
+        )
+        self.mark_sent(key)
 
-            # Handle group presentation for undergraduates
-            if is_group_presentation:
-                print("Group Presentation by undergrads")
-                if self.presentation_reminders_enabled:
-                    print("Sending presentation reminders...")
-                    for presenter_info in presenters:
-                        subject = "LFL Lab Meeting Presentation"
-                        message = f"Hello {presenter_info['name']},\n\nYou are scheduled to present at next week's lab meeting - {pres_date}." + MEETING_SIGNATURE
-                        self.email_notifier.send_email([presenter_info['email']], subject, message)
+    # ---------- duties ----------
 
-                    # Create Google Calendar event for group presentation
-                    self.calendar_manager.create_timed_event(
-                        title="Undergraduate Group Presentation",
-                        date=pres_date,
-                        start_time_str=self.presentation_time,
-                        attendees=[member['email'] for member in presenters]
-                    )
-                else:
-                    print("Presentation reminders disabled, skipping emails and calendar events")
+    def next_member(self, members, current_id):
+        ids = [m["id"] for m in members]
+        if not ids:
+            return None
+        if current_id not in ids:
+            return members[0]
+        return members[(ids.index(current_id) + 1) % len(ids)]
 
-            # Handle individual presentation
-            else:
-                presenter_info = presenters[0]  # Only one presenter
-                print(f"Presentation by {presenter_info['name']}")
-                if self.presentation_reminders_enabled:
-                    print("Sending presentation reminders...")
-                    subject = "LFL Lab Meeting Presentation"
-                    message = f"Hello {presenter_info['name']},\n\nYou are scheduled to present at next week's lab meeting - {pres_date}." + MEETING_SIGNATURE
-                    self.email_notifier.send_email([presenter_info['email']], subject, message)
-
-                    # Create Google Calendar event for individual presentation
-                    self.calendar_manager.create_timed_event(
-                        title="Group Meeting Presentation by " + presenter_info['name'],
-                        date=pres_date,
-                        start_time_str=self.presentation_time,
-                        attendees=[member['email'] for member in presenters],
-                        location=self.location
-                    )
-                else:
-                    print("Presentation reminders disabled, skipping emails and calendar events")
-
-            # Update the duty tracker
-            self.update_duty_tracker('presentation', next_presenter_id)
-
-    def load_duty_tracker(self):
-        with open('duty_tracker.json', 'r') as file:
-            return json.load(file)
-
-    def get_all_members(self):
-        """
-        Returns a list of all lab members
-        """
-        return list(self.lab_members.values())
-
-    def get_all_member_emails(self):
-        """
-        Returns a list of all lab member emails
-        """
-        return [member['email'] for member in self.lab_members.values()]
-
-    def get_next_presenter(self, current_presenter_id):
-        members_list = list(self.lab_members.values())
-        current_index = members_list.index(next((member for member in members_list if member['id'] == current_presenter_id), members_list[0]))
-
-        next_index = (current_index + 1) % len(members_list)
-        next_presenter = members_list[next_index]
-
-        if next_presenter['role'] == 'Undergraduate Student':
-            # Find all undergraduates
-            undergrads = [member for member in members_list if member['role'] == 'Undergraduate Student']
-
-            # Return the list of undergraduates and set the next presenter to the first non-undergraduate
-            next_non_undergrad_index = (members_list.index(undergrads[-1]) + 1) % len(members_list)
-            next_non_undergrad_id = members_list[next_non_undergrad_index]['id']
-
-            return undergrads, next_non_undergrad_id, True
-        else:
-            # Next presenter is not an undergraduate
-            return [next_presenter], next_presenter['id'], False
-
-    def lab_maintance_email(self, recipient_name, date_maintenance):
-
-        ln2_instruction = "Please schedule a Liquid Nitrogen Fill Up with Jivin (jseward@usc.edu) and refill our tank"
-
-        instructions = [ln2_instruction, "Purchase any outstanding item left on the Purchasing Wish list", "After you purchase something put it on the #purchasing channel" ,"Check Lab Inventory: napkins, water filters, gloves, masks, printing supply, compressed air", "Check Chemical Inventory", "Assess Water Filter Status", "Check cooling water temperature and pressure", "Fill up traps and dewars with LN2", "General Cleanup of the Lab (call people out if needed)","Monitor waste labels and complete them if they are missing any information", "Issue a Waste Pick Up Request with EH&S if Accumulation Date on a label is almost 9 months or if you need to dispose of the waste ASAP", "Version Control and Back Up Code Base on GitHub"]
-
-        reminders = ["🌳 Wear O2 monitor while doing LN2 fill up","🚪 Keep Back Room Door open while doing LN2 fill up","🪤 Don't position yourself such that you are trapped by the dewar","👖 Wear full pants on Lab Maintenance Day", "🚫 Don't reuse gloves", "🦠 Don't touch non-contaminated items with gloves", "🧤 Wear thermal gloves when working with LN2", "🥼🥽 Wear safety coat and goggles", "👥 Use the buddy system if not comfortable doing a task alone"]
-
-
-        return create_email_content(recipient_name, date_maintenance, instructions, reminders)
-
-
-    
     def send_lab_maintenance_reminders(self):
-        should_send = datetime.today().weekday() == self.maintenance_day or self.force_maintenance_reminder
-        if should_send:
-            if self.force_maintenance_reminder:
-                print("Force maintenance reminder enabled, sending regardless of day...")
-            tracker = self.load_duty_tracker()
-            current_maintenance_id = tracker.get('maintenance', None)
-            eligible_members = [member for member in self.lab_members.values() if member['role'] in ['PhD Student', 'Post-Doc']]
-            next_maintenance_id = self.get_next_member(eligible_members, current_maintenance_id)
+        key = f"maintenance:{self.today}"
+        if not self.force_maintenance and (self.today.weekday() != self.maintenance_day or self.already_sent(key)):
+            return
+        eligible = [m for m in self.lab_members.values() if m["role"] in ("PhD Student", "Post-Doc")]
+        maintainer = self.next_member(eligible, self.tracker.get("maintenance"))
+        if not maintainer:
+            raise RuntimeError("No PhD students or post-docs in lab_members.json for maintenance duty")
 
-            # Send email reminder
-            maintainer_info = next((member for member in eligible_members if member['id'] == next_maintenance_id), {})
-            
-            # Create email content
-            date_maintenance = (date.today() + timedelta(days=1)).isoformat()
-            maintenance_message = self.lab_maintance_email(maintainer_info['name'], date_maintenance)
+        print(f"Maintenance week by - {maintainer['name']}")
+        message = maintenance_email(maintainer["name"])
+        self.email([maintainer["email"]], "Lab Maintenance Reminder", message)
 
-            if maintainer_info:
-                subject = "Lab Maintenance Reminder"
-                message = maintenance_message
-                print(f"Maintenance week by - {maintainer_info['name']}")
-                self.email_notifier.send_email([maintainer_info['email']], subject, message)
-
-                # Create a calendar event for the maintenance week
-                start_date = (date.today() + timedelta(days=3)).isoformat()  # Start from next Monday
-                end_date = (date.today() + timedelta(days=7)).isoformat()    # End on next Friday
-                self.calendar_manager.create_event(
-                    title=f"Lab Maintenance by {maintainer_info['name']}",
-                    description=maintenance_message,
-                    start_date=start_date,
-                    end_date=end_date,
-                    attendees=[maintainer_info['email']],
-                    location=self.location,
-                    all_day=True
-                )
-
-            # Update the duty tracker
-            self.update_duty_tracker('maintenance', next_maintenance_id)
+        start = self.today + timedelta(days=7 - self.today.weekday())  # next Monday
+        if self.dry_run:
+            print(f"[dry run] all-day maintenance event {start} to {start + timedelta(days=4)}")
+        else:
+            self.calendar_manager.create_event(
+                title=f"Lab Maintenance by {maintainer['name']}",
+                description=message,
+                start_date=start.isoformat(),
+                end_date=(start + timedelta(days=5)).isoformat(),  # end is exclusive -> through Friday
+                attendees=[maintainer["email"]],
+                location=self.location,
+                all_day=True,
+            )
+        self.tracker["maintenance"] = maintainer["id"]
+        self.mark_sent(key)
 
     def send_lab_snacks_reminders(self):
-        # Send reminders on the day before the presentation including edgecase of sunday
-        if datetime.today().weekday() == self.presentation_day - 1 or (datetime.today().weekday() == 6 and self.presentation_day == 0):
-            print("Sending lab snacks reminders...")
-            tracker = self.load_duty_tracker()
-            current_snacks_id = tracker.get('snacks', None)
-            eligible_members = [member for member in self.lab_members.values() if member['role'] != 'Undergraduate Student']
-            next_snacks_id = self.get_next_member(eligible_members, current_snacks_id)
+        tomorrow = self.today + timedelta(days=1)
+        meeting = self.schedule().get(tomorrow)
+        key = f"snacks:{tomorrow}"
+        if not meeting or meeting.kind != TALK or self.already_sent(key):
+            return
+        eligible = [m for m in self.lab_members.values() if m["role"] != "Undergraduate Student"]
+        person = self.next_member(eligible, self.tracker.get("snacks"))
+        if not person:
+            return
+        print(f"Snacks bought by - {person['name']}")
+        self.email(
+            [person["email"]],
+            "Lab Snacks Reminder",
+            f"Hello {first_name(person)},\n\nThis is a reminder for you to bring snacks for the lab meeting "
+            f"tomorrow ({tomorrow:%A, %B %d})." + SERVICE_SIGNATURE,
+        )
+        self.tracker["snacks"] = person["id"]
+        self.mark_sent(key)
 
-            # Send email reminder
-            snack_person_info = next((member for member in eligible_members if member['id'] == next_snacks_id), {})
-            if snack_person_info:
-                meeting_date = (date.today() + timedelta(days=1)).strftime("%A, %B %d")
-                subject = "Lab Snacks Reminder"
-                message = f"Hello {snack_person_info['name']},\n\nThis is a reminder for you to bring snacks for the lab meeting tomorrow ({meeting_date})." + SERVICE_SIGNATURE
-                self.email_notifier.send_email([snack_person_info['email']], subject, message)
 
-            print("Snacks bought by - ", snack_person_info['name'])
-            # Update the duty tracker
-            self.update_duty_tracker('snacks', next_snacks_id)
+def report_failure(errors, dry_run=False):
+    body = (
+        "System Generated Error Message:\n" + "=" * 30 + "\n\n" + "\n\n".join(errors) +
+        "\n\nCommon fix:\n" + "=" * 30 + "\n\n"
+        "If the error mentions an expired or revoked Google token: run `python main.py` locally once "
+        "(it opens a browser to re-authenticate and rewrites token.pickle), re-encrypt token.pickle into "
+        "token.pickle.enc, and push.\n"
+    )
+    admins = admin_emails()
+    if dry_run or not admins:
+        print(body)
+        return
+    try:
+        EmailNotifier(os.environ.get("GMAIL_USERNAME"), os.environ.get("GMAIL_PASSWORD")).send_email(
+            admins, "Lab Notification System Error", body
+        )
+    except Exception as e:
+        print(f"Could not email admins about the failure: {e}")
 
-def alert_developer(e):
-    gmail_username = os.environ.get('GMAIL_USERNAME')
-    gmail_password = os.environ.get('GMAIL_PASSWORD')
-    email_notifier = EmailNotifier(gmail_username, gmail_password)
-    token_error_msg = "('invalid_grant: Token has been expired or revoked.', {'error': 'invalid_grant', 'error_description': 'Token has been expired or revoked.'})"
-    resolution_msg = f"If error message is\n`{token_error_msg}`\nresoultion is:\n\n1) Delete the `token.pickle` file\n2) Run the script again"
-    bar = "=" * 30
-    content = f"System Generated Error Message:\n{bar}\n\n{str(e)}\n\nResolutions:\n{bar}\n\n{resolution_msg}"
-    email_notifier.send_email([__email__], "Lab Notification System Error", content)
-
-def test_update_duty_tracker(system):
-    """Test function to update the duty tracker and push changes."""
-    print("Running test to update duty tracker...")
-
-    # Simulate updating the duty tracker
-    duty_type = "presentation"
-    next_member_id = "test_member_id"
-    system.update_duty_tracker(duty_type, next_member_id)
-
-    # Verify the update
-    with open('duty_tracker.json', 'r') as file:
-        tracker = json.load(file)
-    assert tracker[duty_type] == next_member_id
-    print("Duty tracker update test passed.")
 
 if __name__ == "__main__":
-
-    presentation_day = os.environ.get('PRESENTATION_DAY', 'Monday')
-    presentation_time = os.environ.get('PRESENTATION_TIME', '12:00 PM')
-    maintenance_day = os.environ.get('MAINTENANCE_DAY', 'Friday')
-    location = os.environ.get('LOCATION', 'SSC 319')
-    send_presentation_reminders = os.environ.get('SEND_PRESENTATION_REMINDERS', 'false').lower() == 'true'
-    force_maintenance_reminder = os.environ.get('FORCE_MAINTENANCE_REMINDER', 'false').lower() == 'true'
-
-    system = None
+    dry_run = env_flag("DRY_RUN")
     try:
-        system = LabNotificationSystem(presentation_day, presentation_time, maintenance_day, location, send_presentation_reminders, force_maintenance_reminder)
-    except Exception as e:
-        print(f"Caught exception during initialization: {e}")
-        alert_developer(e)
-        sys.exit(1)
-    try:
-        system.run()
-        # Run the test case
-        #test_update_duty_tracker(system)
-    except Exception as e:
-        print(f"Caught exception during execution: {e}")
-        alert_developer(e)
+        errors = LabNotificationSystem(dry_run=dry_run).run()
+    except Exception:
+        errors = [f"[startup]\n{traceback.format_exc()}"]
+        print(errors[0])
+    if errors:
+        report_failure(errors, dry_run)
         sys.exit(1)
