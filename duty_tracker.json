@@ -1,7 +1,8 @@
 {
-    "maintenance": "4",
+    "maintenance": "6",
     "snacks": "1",
     "sent": [
+        "maintenance:2026-12-25",
         "schedule-empty:2026-12-21"
     ]
 }
